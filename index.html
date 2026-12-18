@@ -459,7 +459,8 @@
     startedAt: 0,
     tickTimer: null,
     testOnly: false,
-    lastError: false
+    lastError: false,
+    server: false         /* 번역 서버 사용 여부 */
   };
 
   var KEYS = {
@@ -530,7 +531,45 @@
      3. API 호출
      ========================================================= */
   function getKey() {
+    if (state.server) return 'server';
     return (KEYS[state.provider] || '').trim();
+  }
+
+  /* 같은 주소에 번역 서버(api/translate)가 있으면 키 없이 서버로 번역 */
+  function translateServer(text) {
+    return fetch('api/translate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text: text })
+    }).then(function (res) {
+      return res.text().then(function (t) {
+        var j = null;
+        try { j = JSON.parse(t); } catch (e) {}
+        if (!res.ok) {
+          var err = new Error((j && j.error) ? String(j.error) + ' (' + res.status + ')' : '번역 서버 오류 (' + res.status + ')');
+          err.status = res.status;
+          throw err;
+        }
+        if (!j || !j.text || !String(j.text).trim()) throw new Error('번역 결과가 비어 있습니다');
+        return j.text;
+      });
+    });
+  }
+
+  function checkServer() {
+    if (location.protocol !== 'https:' && location.protocol !== 'http:') return;
+    fetch('api/translate', { cache: 'no-store' }).then(function (res) {
+      return res.ok ? res.json() : null;
+    }).then(function (j) {
+      if (!j || !j.ok) return;
+      state.server = true;
+      el.btnApi.classList.add('hide');
+      el.keyField.classList.add('hide');
+      el.provider.disabled = true;
+      el.provider.title = '번역 서버가 키를 가지고 있어 여기서 바꿀 필요가 없습니다';
+      showToastOnce('server', '번역 서버에 연결됐습니다. API 키를 넣지 않아도 바로 번역됩니다.', '', 4000);
+      retryPending();
+    }).catch(function () { /* 서버 없음 → 키 입력 방식 */ });
   }
 
   function httpError(status, detail) {
@@ -681,6 +720,7 @@
   }
 
   function translateOnce(text) {
+    if (state.server) return translateServer(text);
     var key = sanitizeKey(getKey());
     if (!key) return Promise.reject(new Error('API 키가 없습니다'));
     var p = detectProvider(key) || state.provider;
@@ -1791,6 +1831,7 @@
     updateEmpty();
 
     updateLangBtn();
+    checkServer();
 
     if (!SR) {
       showToast('이 브라우저는 음성 인식을 지원하지 않습니다.\nChrome 또는 Edge에서 열어 주세요. (음성 인식에는 인터넷 연결이 필요합니다)', 'error', 0);
