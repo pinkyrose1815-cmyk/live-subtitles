@@ -586,8 +586,45 @@
     });
   }
 
-  function translateGemini(text, key, noThinking) {
-    var url = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=' + encodeURIComponent(key);
+  /* Gemini 모델: 기본은 항상 최신 Flash를 가리키는 별칭. 404가 나면 키로 쓸 수 있는 모델 목록에서 자동 선택 */
+  var GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/';
+  var geminiModel = lsGet('les.geminiModel', 'gemini-flash-latest');
+
+  function pickGeminiModel(key) {
+    return fetch(GEMINI_BASE + 'models?pageSize=200&key=' + encodeURIComponent(key))
+      .then(readJson)
+      .then(function (data) {
+        var list = (data && data.models) || [];
+        var all = [], names = [];
+        for (var i = 0; i < list.length; i++) {
+          var m = list[i];
+          var methods = m.supportedGenerationMethods || [];
+          var name = String(m.name || '').replace(/^models\//, '');
+          if (methods.indexOf('generateContent') < 0) continue;
+          if (!/gemini/.test(name)) continue;
+          if (/image|tts|audio|live|embed|vision|robotics|computer/.test(name)) continue;
+          all.push(name);
+          if (!/exp|preview/.test(name)) names.push(name);
+        }
+        if (!names.length) names = all;
+        if (!names.length) throw new Error('이 키로 쓸 수 있는 Gemini 모델이 없습니다');
+        function score(n) {
+          var v = parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [0, 0])[1]) || 0;
+          var s = v * 10;
+          if (/flash/.test(n)) s += 5;
+          if (/lite/.test(n)) s -= 2;
+          if (/latest/.test(n)) s += 1;
+          return s;
+        }
+        names.sort(function (a, b) { return score(b) - score(a); });
+        geminiModel = names[0];
+        lsSet('les.geminiModel', geminiModel);
+        return geminiModel;
+      });
+  }
+
+  function translateGemini(text, key, noThinking, triedPick) {
+    var url = GEMINI_BASE + 'models/' + geminiModel + ':generateContent?key=' + encodeURIComponent(key);
     var gen = { temperature: 0.2, maxOutputTokens: 400 };
     if (!noThinking) gen.thinkingConfig = { thinkingBudget: 0 };
     var body = {
@@ -612,8 +649,14 @@
       return out;
     }).catch(function (err) {
       if (!noThinking && err && err.status === 400) {
-        return translateGemini(text, key, true);
+        return translateGemini(text, key, true, triedPick);
       }
+      if (!triedPick && err && err.status === 404) {
+        return pickGeminiModel(key).then(function () {
+          return translateGemini(text, key, noThinking, true);
+        });
+      }
+      if (err && err.status === 404) err.message += ' · 모델 ' + geminiModel;
       throw err;
     });
   }
