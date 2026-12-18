@@ -618,11 +618,36 @@
     });
   }
 
+  /* 키 모양으로 엔진 판단: AIza… → Gemini, sk-… → OpenAI */
+  function detectProvider(key) {
+    if (/^AIza/.test(key)) return 'gemini';
+    if (/^sk-/.test(key)) return 'openai';
+    return '';
+  }
+
+  /* 복사·붙여넣기 때 섞이는 공백·줄바꿈·보이지 않는 문자·따옴표 제거 */
+  function sanitizeKey(v) {
+    return String(v || '')
+      .replace(/[\s​-‍⁠﻿ ]/g, '')
+      .replace(/^["'“”‘’]+|["'“”‘’]+$/g, '')
+      .replace(/^Bearer/i, '');
+  }
+
+  function keyHint(key) {
+    return key ? key.slice(0, 4) + '…(' + key.length + '자)' : '없음';
+  }
+
   function translateOnce(text) {
-    var key = getKey();
+    var key = sanitizeKey(getKey());
     if (!key) return Promise.reject(new Error('API 키가 없습니다'));
-    if (state.provider === 'gemini') return translateGemini(text, key, false);
-    return translateOpenAI(text, key);
+    var p = detectProvider(key) || state.provider;
+    var job = (p === 'gemini') ? translateGemini(text, key, false) : translateOpenAI(text, key);
+    return job.catch(function (err) {
+      if (err && (err.status === 401 || err.status === 400 || err.status === 403)) {
+        err.message += ' · ' + (p === 'gemini' ? 'Gemini' : 'OpenAI') + ' 키 ' + keyHint(key);
+      }
+      throw err;
+    });
   }
 
   function wait(ms) {
@@ -1249,17 +1274,28 @@
   }
 
   function saveKey() {
-    var v = el.key.value.trim();
+    var v = sanitizeKey(el.key.value);
     if (!v) {
       showToast('API 키를 입력한 뒤 저장을 눌러 주세요.', 'warn', 3500);
       try { el.key.focus(); } catch (e) {}
       return;
     }
+    var msg = '';
+    var detected = detectProvider(v);
+    if (detected && detected !== state.provider) {
+      /* 키 종류에 맞게 번역 엔진을 자동으로 바꿈 */
+      state.provider = detected;
+      el.provider.value = detected;
+      lsSet(K.provider, detected);
+      msg = '\n키 모양을 보고 번역 엔진을 ' + providerName() + '(으)로 바꿨습니다.';
+    } else if (!detected) {
+      msg = '\n주의: OpenAI 키는 sk-, Gemini 키는 AIza로 시작합니다. 키를 다시 확인해 주세요.';
+    }
     KEYS[state.provider] = v;
     lsSet(state.provider === 'gemini' ? K.keyGemini : K.keyOpenAI, v);
     setKeyEditing(false);
     renderKeyState();
-    showToast(providerName() + ' 키를 저장했습니다.', '', 3000);
+    showToast(providerName() + ' 키를 저장했습니다 (' + keyHint(v) + ').' + msg, detected ? '' : 'warn', 6000);
     retryPending();
   }
 
