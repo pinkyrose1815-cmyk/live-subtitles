@@ -307,6 +307,7 @@
     <div class="actions">
       <button id="btnStart" class="btn primary" type="button">시작</button>
       <button id="btnFloat" class="btn accent" type="button" title="다른 창(파워포인트 등) 위에 항상 위로 띄웁니다">📌 팝업</button>
+      <button id="btnApi" class="btn ghost" type="button" title="API 키 입력">🔑 API 입력</button>
       <button id="btnLang" class="btn lang" type="button" title="음성 인식 언어 전환">🎤 한국어</button>
       <button id="btnFontDown" class="btn ghost" type="button" title="글자 작게">A−</button>
       <button id="btnFontUp" class="btn ghost" type="button" title="글자 크게">A+</button>
@@ -324,14 +325,12 @@
           <option value="gemini">Google Gemini · 2.5 Flash</option>
         </select>
       </label>
-      <div class="field grow">
+      <div id="keyField" class="field grow hide">
         <span>API 키 (이 브라우저에만 저장됩니다)</span>
         <div class="keywrap">
-          <span id="keyState" class="keystate">저장된 키 없음</span>
-          <input id="key" class="hide" type="password" autocomplete="off" spellcheck="false" placeholder="sk-... 또는 AIza...">
-          <button id="btnKeyEdit" class="btn sm accent" type="button">API 입력</button>
-          <button id="btnKeySave" class="btn sm primary hide" type="button">저장</button>
-          <button id="btnKeyCancel" class="btn sm ghost hide" type="button">취소</button>
+          <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="sk-... 또는 AIza...">
+          <button id="btnKeySave" class="btn sm primary" type="button">저장</button>
+          <button id="btnKeyCancel" class="btn sm ghost" type="button">취소</button>
           <button id="btnDelKey" class="btn sm ghost" type="button" title="저장된 키 삭제">키 삭제</button>
         </div>
       </div>
@@ -400,7 +399,7 @@
     btnFontDown: $('btnFontDown'), btnFontUp: $('btnFontUp'),
     btnFull: $('btnFull'), btnLean: $('btnLean'),
     panel: $('panel'), provider: $('provider'), key: $('key'),
-    keyState: $('keyState'), btnKeyEdit: $('btnKeyEdit'),
+    keyField: $('keyField'), btnApi: $('btnApi'),
     btnKeySave: $('btnKeySave'), btnKeyCancel: $('btnKeyCancel'), btnDelKey: $('btnDelKey'),
     font: $('font'), fontLabel: $('fontLabel'), koToggle: $('koToggle'),
     btnTest: $('btnTest'), btnClear: $('btnClear'), btnSave: $('btnSave'),
@@ -1233,19 +1232,20 @@
 
   function renderKeyState() {
     var has = !!(KEYS[state.provider] || '').trim();
-    el.keyState.textContent = has ? '●●●●●●●●  ' + providerName() + ' 키 저장됨' : '저장된 키 없음';
-    el.keyState.className = 'keystate' + (has ? ' on' : '');
+    el.btnApi.textContent = has ? '🔑 API ✓' : '🔑 API 입력';
+    el.btnApi.className = 'btn lang' + (has ? ' on' : '');
+    el.btnApi.title = has ? providerName() + ' 키 저장됨 · 누르면 새 키를 입력합니다' : 'API 키 입력';
   }
 
+  /* 평소에는 API 입력칸 전체를 숨기고, 🔑 버튼을 누를 때만 보여 줍니다. */
   function setKeyEditing(on) {
     el.key.value = '';
     el.key.type = 'password';
-    el.key.classList.toggle('hide', !on);
-    el.btnKeySave.classList.toggle('hide', !on);
-    el.btnKeyCancel.classList.toggle('hide', !on);
-    el.keyState.classList.toggle('hide', on);
-    el.btnKeyEdit.classList.toggle('hide', on);
-    if (on) { try { el.key.focus(); } catch (e) {} }
+    el.keyField.classList.toggle('hide', !on);
+    if (on) {
+      if (state.lean) { state.lean = false; applyLean(); }
+      try { el.key.focus(); } catch (e) {}
+    }
   }
 
   function saveKey() {
@@ -1639,7 +1639,9 @@
 
     el.provider.addEventListener('change', applyProvider);
 
-    el.btnKeyEdit.addEventListener('click', function () { setKeyEditing(true); });
+    el.btnApi.addEventListener('click', function () {
+      setKeyEditing(el.keyField.classList.contains('hide'));
+    });
     el.btnKeySave.addEventListener('click', saveKey);
     el.btnKeyCancel.addEventListener('click', function () { setKeyEditing(false); });
     el.key.addEventListener('keydown', function (e) {
