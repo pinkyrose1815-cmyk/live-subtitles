@@ -449,6 +449,9 @@
     queue: [],
     busy: false,
     held: '',
+    lastInterim: '',      /* 아직 확정(isFinal)되지 않은 중간 결과 */
+    lastForced: null,     /* 중간 결과를 강제로 확정한 기록 { norm, at } */
+    lastFinal: null,      /* 마지막으로 정상 확정된 문장 { norm, at } */
     pendingTimer: null,
     restartTimer: null,
     restartDelay: 400,
@@ -849,16 +852,75 @@
     for (var i = ev.resultIndex; i < res.length; i++) {
       var r = res[i];
       var txt = (r && r[0] && r[0].transcript) ? r[0].transcript : '';
-      if (r.isFinal) onFinal(txt);
-      else interim += txt;
+      if (r.isFinal) {
+        state.lastInterim = '';           /* 2. 확정되면 중간 결과 비우기 */
+        onFinal(txt);
+      } else {
+        interim += txt;
+      }
     }
+    /* 1. 아직 확정되지 않은 중간 결과를 계속 저장 */
+    state.lastInterim = interim.replace(/\s+/g, ' ').trim();
     if (interim) setInterim(interim);
     else if (res.length && res[res.length - 1].isFinal) setInterim('');
+  }
+
+  /* 비교용: 공백·문장부호를 빼고 소문자로 */
+  function normText(s) {
+    return String(s || '').toLowerCase().replace(/[\s.,?!。？！、·…'"“”‘’\-–—]/g, '');
+  }
+
+  function isRecent(rec) {
+    return !!(rec && (Date.now() - rec.at) < 15000);
+  }
+
+  /* 3. 오류(aborted 포함)·종료로 끊겼을 때 남은 중간 결과를 확정 문장으로 처리 */
+  function commitInterim() {
+    var t = state.lastInterim;
+    state.lastInterim = '';
+    setInterim('');
+    if (!t) return;
+    var n = normText(t);
+    if (!n) return;
+    /* 4. 중복 방지: 방금 정상 확정된 문장과 같거나 그 안에 들어 있으면 건너뜀 */
+    if (isRecent(state.lastFinal) && state.lastFinal.norm.indexOf(n) >= 0) return;
+    if (isRecent(state.lastForced) && state.lastForced.norm === n) return;
+    state.lastForced = { norm: n, at: Date.now() };
+    pushText(t);
+    flushHeld();
   }
 
   function onFinal(text) {
     var t = String(text).replace(/\s+/g, ' ').trim();
     if (!t) return;
+    var n = normText(t);
+    if (!n) return;
+
+    /* 4. 중복 방지: 강제 확정한 문장의 isFinal이 뒤늦게 오면 건너뛰거나 새 부분만 사용 */
+    if (isRecent(state.lastForced)) {
+      var f = state.lastForced.norm;
+      if (f.indexOf(n) >= 0) { state.lastForced = null; return; }
+      if (n.indexOf(f) === 0) {
+        t = trimLeadingNorm(t, f.length);
+        state.lastForced = null;
+        if (!normText(t)) return;
+      }
+    }
+    state.lastFinal = { norm: n, at: Date.now() };
+    pushText(t);
+  }
+
+  /* 원문 t에서 앞쪽 정규화 글자 count개만큼을 잘라낸 나머지 */
+  function trimLeadingNorm(t, count) {
+    var seen = 0;
+    for (var i = 0; i < t.length; i++) {
+      if (normText(t.charAt(i))) seen++;
+      if (seen >= count) return t.slice(i + 1).trim();
+    }
+    return '';
+  }
+
+  function pushText(t) {
     state.held = state.held ? (state.held + ' ' + t) : t;
     clearTimeout(state.pendingTimer);
 
@@ -886,6 +948,9 @@
 
   function handleError(ev) {
     var code = (ev && ev.error) ? ev.error : 'unknown';
+
+    /* 3. aborted 등으로 끊겨도 말하던 문장은 살림 */
+    commitInterim();
 
     if (code === 'not-allowed' || code === 'service-not-allowed') {
       state.lastError = true;
@@ -955,6 +1020,7 @@
     r.onerror = handleError;
 
     r.onend = function () {
+      commitInterim();               /* 3. 남은 중간 결과 확정 */
       state.recognizing = false;
       updateStatus();
       if (state.active) scheduleRestart();
@@ -999,6 +1065,7 @@
     state.active = false;
     clearTimeout(state.restartTimer);
     clearTimeout(state.pendingTimer);
+    commitInterim();
     flushHeld();
 
     state.recognizing = false;
@@ -1052,6 +1119,7 @@
 
   function restartRecognition() {
     clearTimeout(state.restartTimer);
+    commitInterim();
     flushHeld();
     if (state.recog) {
       var r = state.recog;
