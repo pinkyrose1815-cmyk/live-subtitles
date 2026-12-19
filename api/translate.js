@@ -1,6 +1,6 @@
 // 실시간 자막 번역 서버 (Vercel Serverless Function)
 // API 키는 코드에 넣지 않고 Vercel 환경 변수에만 둡니다.
-//   GEMINI_API_KEY  (AIza…)  또는  OPENAI_API_KEY (sk-…)
+//   GEMINI_API_KEY  (AQ.… 또는 AIza…)  또는  OPENAI_API_KEY (sk-…)
 // 둘 다 있으면 Gemini를 씁니다.
 
 const SYSTEM_PROMPT = [
@@ -68,7 +68,7 @@ async function readJson(res) {
 }
 
 async function pickGeminiModel(key) {
-  const data = await readJson(await fetch(GEMINI_BASE + 'models?pageSize=200&key=' + encodeURIComponent(key)));
+  const data = await readJson(await fetch(GEMINI_BASE + 'models?pageSize=200', { headers: { 'x-goog-api-key': key } }));
   const all = [];
   const stable = [];
   for (const m of (data && data.models) || []) {
@@ -95,15 +95,15 @@ async function pickGeminiModel(key) {
 }
 
 async function gemini(text, noThinking, triedPick) {
-  const key = process.env.GEMINI_API_KEY;
+  const key = String(process.env.GEMINI_API_KEY).trim();
   const gen = { temperature: 0.2, maxOutputTokens: 400 };
   if (!noThinking) gen.thinkingConfig = { thinkingBudget: 0 };
   try {
     const data = await readJson(await fetch(
-      GEMINI_BASE + 'models/' + geminiModel + ':generateContent?key=' + encodeURIComponent(key),
+      GEMINI_BASE + 'models/' + geminiModel + ':generateContent',
       {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
           contents: [{ role: 'user', parts: [{ text }] }],
