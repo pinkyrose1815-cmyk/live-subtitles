@@ -353,14 +353,13 @@
     </div>
 
     <details id="help">
-      <summary>사용법 · API 키 발급 · 문제 해결</summary>
+      <summary>사용법 · 문제 해결</summary>
       <div class="help-body">
-        <p><b>API 키</b> — OpenAI: <a href="https://platform.openai.com/api-keys" target="_blank" rel="noreferrer">platform.openai.com/api-keys</a> · Google: <a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">aistudio.google.com/apikey</a>. 한 번 입력하면 이 브라우저에 저장되어 다시 넣지 않아도 됩니다.</p>
         <p><b>브라우저</b> — Chrome 또는 Edge에서 열어 주세요. 음성 인식은 인터넷 연결이 필요합니다.</p>
         <p><b>자동 교차 번역</b> — 말한 언어를 스스로 판단해 한국어는 영어로, 영어는 한국어로 번역합니다. <b>🎤</b> 버튼은 음성 인식 언어를 바꾸는 스위치입니다. 학생이 영어로 질문할 때 <b>🎤 English</b>를 누르면 영어를 또렷하게 받아쓰고 한국어 자막이 나옵니다. (한국어 인식 상태에서도 짧은 영어 문장은 한국어 자막으로 번역됩니다.)</p>
         <p><b>📌 항상 위 팝업</b> — Chrome/Edge의 Document Picture-in-Picture로 파워포인트 등 다른 창 위에 자막 창을 띄웁니다. 창 모서리를 끌어 크기를 자유롭게 바꿀 수 있고, 글자는 창 크기에 맞춰 자동으로 조절됩니다. 이 기능이 안 되는 환경에서는 크기 조절이 되는 일반 팝업 창으로 열리며, 그때는 항상 위가 아닙니다. <code>file://</code>로 열었을 때 PiP가 막히면 <code>localhost</code>나 <code>https</code> 주소로 열면 동작합니다.</p>
         <p><b>강의 중</b> — 이 탭을 다른 탭 뒤로 보내면 음성 인식이 멈출 수 있습니다. 자막은 팝업 창에 띄워 두고 보세요. 말이 끊겨 인식이 멈추면 자동으로 다시 연결됩니다.</p>
-        <p><b>개인정보</b> — API 키는 이 컴퓨터의 브라우저 저장소에만 보관되며, 음성은 브라우저의 음성 인식으로 텍스트가 된 뒤 번역 API로 전송됩니다. 공용 컴퓨터에서는 사용 후 <b>키 삭제</b>를 눌러 주세요.</p>
+        <p><b>개인정보</b> — 음성은 브라우저의 음성 인식으로 텍스트가 된 뒤 번역 API로 전송됩니다.</p>
       </div>
     </details>
   </section>
@@ -370,7 +369,6 @@
       <h1>실시간 한↔영 자막</h1>
       <p>한국어로 말하면 영어로, 영어로 물으면 한국어로 자동 번역됩니다. 강의 자료 위에 띄워 두려면 <b>📌 팝업</b>을 누르세요.</p>
       <ol>
-        <li>번역 엔진과 <b>API 키</b>를 한 번만 입력하세요.</li>
         <li><b>시작</b>을 누르고 마이크를 <b>허용</b>하세요.</li>
         <li>학생이 영어로 질문하면 <b>🎤 English</b>를 눌러 영어로 받아쓰세요. 다시 누르면 한국어로 돌아옵니다.</li>
         <li>글자는 <b>A+ / A−</b>, 팝업 창은 테두리를 끌어 크기를 조절하세요.</li>
@@ -579,7 +577,7 @@
       el.keyField.classList.add('hide');
       el.provider.disabled = true;
       el.provider.title = '번역 서버가 키를 가지고 있어 여기서 바꿀 필요가 없습니다';
-      showToastOnce('server', '번역 서버에 연결됐습니다. API 키를 넣지 않아도 바로 번역됩니다.', '', 4000);
+      showToastOnce('server', '번역 서버에 연결됐습니다.', '', 4000);
       retryPending();
     }).catch(function () { /* 서버 없음 → 키 입력 방식 */ });
   }
