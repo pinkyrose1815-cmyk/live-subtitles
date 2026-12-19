@@ -196,6 +196,9 @@
   body.show-ko .line .ko { display: block; }
   .line .en.err { color: #fca5a5; font-size: 0.58em; font-weight: 500; cursor: pointer; }
   .line.blank { display: none; }
+  .line .en.draft { opacity: 0.72 !important; font-style: italic; }
+  .live-line { max-width: 1500px; margin: 0 auto; animation: none; }
+  .live-line:empty { display: none; }
   .line.nokey .en { display: none; }
   .line.nokey .ko { opacity: 0.45; }
 
@@ -460,6 +463,8 @@
     tickTimer: null,
     testOnly: false,
     lastError: false,
+    running: 0,           /* 동시에 진행 중인 번역 수 */
+    preview: { token: 0, src: '', en: '', busy: false, lastAt: 0, blockedUntil: 0, timer: null },
     server: false         /* 번역 서버 사용 여부 */
   };
 
@@ -536,11 +541,14 @@
   }
 
   /* 같은 주소에 번역 서버(api/translate)가 있으면 키 없이 서버로 번역 */
-  function translateServer(text) {
+  function translateServer(text, draft) {
+    var ctl = window.AbortController ? new AbortController() : null;
+    var tm = setTimeout(function () { if (ctl) ctl.abort(); }, draft ? 6000 : 15000);
     return fetch('api/translate', {
       method: 'POST',
+      signal: ctl ? ctl.signal : undefined,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ text: text })
+      body: JSON.stringify({ text: text, draft: !!draft })
     }).then(function (res) {
       return res.text().then(function (t) {
         var j = null;
@@ -553,6 +561,10 @@
         if (!j || !j.text || !String(j.text).trim()) throw new Error('번역 결과가 비어 있습니다');
         return j.text;
       });
+    }).then(function (v) { clearTimeout(tm); return v; }, function (err) {
+      clearTimeout(tm);
+      if (err && err.name === 'AbortError') throw new Error('번역 응답이 너무 늦습니다');
+      throw err;
     });
   }
 
@@ -625,9 +637,9 @@
     });
   }
 
-  /* Gemini 모델: 기본은 항상 최신 Flash를 가리키는 별칭. 404가 나면 키로 쓸 수 있는 모델 목록에서 자동 선택 */
+  /* Gemini 모델: 기본은 응답이 빠른 Flash-Lite. 404가 나면 키로 쓸 수 있는 모델 목록에서 자동 선택 */
   var GEMINI_BASE = 'https://generativelanguage.googleapis.com/v1beta/';
-  var geminiModel = lsGet('les.geminiModel', 'gemini-flash-latest');
+  var geminiModel = lsGet('les.geminiModel2', 'gemini-3.5-flash-lite');
 
   function pickGeminiModel(key) {
     return fetch(GEMINI_BASE + 'models?pageSize=200', { headers: { 'x-goog-api-key': key } })
@@ -651,13 +663,13 @@
           var v = parseFloat((n.match(/gemini-(\d+(?:\.\d+)?)/) || [0, 0])[1]) || 0;
           var s = v * 10;
           if (/flash/.test(n)) s += 5;
-          if (/lite/.test(n)) s -= 2;
+          if (/lite/.test(n)) s += 100;
           if (/latest/.test(n)) s += 1;
           return s;
         }
         names.sort(function (a, b) { return score(b) - score(a); });
         geminiModel = names[0];
-        lsSet('les.geminiModel', geminiModel);
+        lsSet('les.geminiModel2', geminiModel);
         return geminiModel;
       });
   }
@@ -665,7 +677,7 @@
   function translateGemini(text, key, noThinking, triedPick) {
     var url = GEMINI_BASE + 'models/' + geminiModel + ':generateContent';
     var gen = { temperature: 0.2, maxOutputTokens: 400 };
-    if (!noThinking) gen.thinkingConfig = { thinkingBudget: 0 };
+    if (!noThinking) gen.thinkingConfig = { thinkingLevel: 'minimal' };
     var body = {
       systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
       contents: [{ role: 'user', parts: [{ text: text }] }],
@@ -719,8 +731,8 @@
     return key ? key.slice(0, 4) + '…(' + key.length + '자)' : '없음';
   }
 
-  function translateOnce(text) {
-    if (state.server) return translateServer(text);
+  function translateOnce(text, draft) {
+    if (state.server) return translateServer(text, draft);
     var key = sanitizeKey(getKey());
     if (!key) return Promise.reject(new Error('API 키가 없습니다'));
     var p = detectProvider(key) || state.provider;
@@ -752,6 +764,9 @@
     var s = {
       key: key, doc: doc, subs: subsEl, stage: stageEl, empty: emptyEl, pinned: true
     };
+    s.live = doc.createElement('div');
+    s.live.className = 'line live-line';
+    subsEl.parentNode.insertBefore(s.live, subsEl.nextSibling);
     if (stageEl) {
       stageEl.addEventListener('scroll', function () {
         s.pinned = (stageEl.scrollHeight - stageEl.scrollTop - stageEl.clientHeight) < 140;
@@ -792,7 +807,8 @@
 
     var en = doc.createElement('div');
     en.className = 'en';
-    en.textContent = '…';
+    en.textContent = item.draft || '…';
+    if (item.draft) en.classList.add('draft');
 
     var ko = doc.createElement('div');
     ko.className = 'ko';
@@ -816,7 +832,7 @@
     var e = item.els[key];
     if (!e) return;
     e.line.classList.remove('blank', 'err-line', 'nokey');
-    e.en.classList.remove('err');
+    e.en.classList.remove('err', 'draft');
 
     if (item.status === 'done') {
       if (item.en) {
@@ -833,7 +849,8 @@
       e.line.classList.add('nokey');
       e.en.textContent = '';
     } else {
-      e.en.textContent = '…';
+      e.en.textContent = item.draft || '…';
+      if (item.draft) e.en.classList.add('draft');
     }
   }
 
@@ -865,8 +882,8 @@
   /* =========================================================
      5. 자막 줄 추가 · 번역 큐
      ========================================================= */
-  function addLine(ko) {
-    var item = { t: new Date(), ko: ko, en: '', status: 'wait', errMsg: '', els: {} };
+  function addLine(ko, draft) {
+    var item = { t: new Date(), ko: ko, en: '', draft: draft || '', status: 'wait', errMsg: '', els: {} };
     state.lines.push(item);
     attachToSurfaces(item);
     updateEmpty();
@@ -879,8 +896,10 @@
     paintAll(item);
   }
 
+  var MAX_PARALLEL = 3;   /* 앞 문장이 늦어도 다음 문장을 기다리게 하지 않음 */
+
   function pump() {
-    if (state.busy) return;
+    if (state.running >= MAX_PARALLEL) return;
 
     var item = null;
     var i;
@@ -899,6 +918,7 @@
       return;
     }
 
+    state.running++;
     state.busy = true;
     item.status = 'doing';
     updateStatus();
@@ -915,14 +935,80 @@
       paintAll(item);
       showToastOnce('apierr', '번역 오류: ' + item.errMsg + '\nAPI 키와 인터넷 연결을 확인해 주세요.', 'error', 8000);
     }).then(function () {
-      state.busy = false;
+      state.running--;
+      state.busy = state.running > 0;
       for (var j = state.queue.length - 1; j >= 0; j--) {
-        if (state.queue[j].status !== 'wait') state.queue.splice(j, 1);
+        var qs = state.queue[j].status;
+        if (qs !== 'wait' && qs !== 'doing') state.queue.splice(j, 1);
       }
       updateStatus();
       scrollAll(false);
       pump();
     });
+    pump();   /* 대기 중인 다음 문장도 바로 함께 번역 */
+  }
+
+  /* ---------- 말하는 도중 미리 번역 ---------- */
+  var PREVIEW_GAP = 2000;      /* 미리보기 요청 사이 최소 간격(ms) */
+
+  function showPreview(text) {
+    var keys = Object.keys(SURF);
+    for (var i = 0; i < keys.length; i++) {
+      var s = SURF[keys[i]];
+      if (!s || !s.live) continue;
+      s.live.textContent = '';
+      if (!text) continue;
+      var d = s.doc.createElement('div');
+      d.className = 'en draft';
+      d.textContent = text;
+      s.live.appendChild(d);
+      if (s.empty) s.empty.classList.add('hide');
+      scrollEnd(s, false);
+    }
+  }
+
+  function clearPreview() {
+    var p = state.preview;
+    p.token++;
+    p.src = '';
+    p.en = '';
+    clearTimeout(p.timer);
+    p.timer = null;
+    showPreview('');
+  }
+
+  function requestPreview() {
+    var p = state.preview;
+    var src = state.lastInterim;
+    var now = Date.now();
+    if (!state.active || !getKey() || p.busy || now < p.blockedUntil) return;
+    if (normText(src).length < 6 || src === p.src) return;
+    if (now - p.lastAt < PREVIEW_GAP) {
+      if (!p.timer) p.timer = setTimeout(function () { p.timer = null; requestPreview(); }, PREVIEW_GAP - (now - p.lastAt));
+      return;
+    }
+    var token = p.token;
+    p.busy = true;
+    p.lastAt = now;
+    translateOnce(src, true).then(function (raw) {
+      if (token !== p.token) return;
+      p.src = src;
+      p.en = clean(raw);
+      showPreview(p.en);
+    }, function (err) {
+      /* 미리보기 실패는 조용히 넘기고 잠시 쉼. 확정 문장은 따로 번역됨 */
+      p.blockedUntil = Date.now() + ((err && err.status === 429) ? 30000 : 5000);
+    }).then(function () {
+      p.busy = false;
+      requestPreview();
+    });
+  }
+
+  /* 확정된 문장이 미리보기와 같은 말로 시작하면, 번역이 올 때까지 미리보기를 보여 줌 */
+  function draftFor(text) {
+    var p = state.preview;
+    var head = normText(p.src).slice(0, 6);
+    return (p.en && head && normText(text).indexOf(head) === 0) ? p.en : '';
   }
 
   function retry(item) {
@@ -968,6 +1054,7 @@
     }
     /* 1. 아직 확정되지 않은 중간 결과를 계속 저장 */
     state.lastInterim = interim.replace(/\s+/g, ' ').trim();
+    if (state.lastInterim) requestPreview();
     if (interim) setInterim(interim);
     else if (res.length && res[res.length - 1].isFinal) setInterim('');
   }
@@ -990,8 +1077,8 @@
     var n = normText(t);
     if (!n) return;
     /* 4. 중복 방지: 방금 정상 확정된 문장과 같거나 그 안에 들어 있으면 건너뜀 */
-    if (isRecent(state.lastFinal) && state.lastFinal.norm.indexOf(n) >= 0) return;
-    if (isRecent(state.lastForced) && state.lastForced.norm === n) return;
+    if (isRecent(state.lastFinal) && state.lastFinal.norm.indexOf(n) >= 0) { clearPreview(); return; }
+    if (isRecent(state.lastForced) && state.lastForced.norm === n) { clearPreview(); return; }
     state.lastForced = { norm: n, at: Date.now() };
     pushText(t);
     flushHeld();
@@ -1006,7 +1093,7 @@
     /* 4. 중복 방지: 강제 확정한 문장의 isFinal이 뒤늦게 오면 건너뛰거나 새 부분만 사용 */
     if (isRecent(state.lastForced)) {
       var f = state.lastForced.norm;
-      if (f.indexOf(n) >= 0) { state.lastForced = null; return; }
+      if (f.indexOf(n) >= 0) { state.lastForced = null; clearPreview(); return; }
       if (n.indexOf(f) === 0) {
         t = trimLeadingNorm(t, f.length);
         state.lastForced = null;
@@ -1045,7 +1132,9 @@
     state.held = '';
     if (!t) return;
     var parts = splitLong(t);
-    for (var i = 0; i < parts.length; i++) addLine(parts[i]);
+    var draft = parts.length === 1 ? draftFor(parts[0]) : '';
+    clearPreview();
+    for (var i = 0; i < parts.length; i++) addLine(parts[i], draft);
   }
 
   function setInterim(t) {
@@ -1187,6 +1276,7 @@
       state.recog = null;
     }
 
+    clearPreview();
     document.body.classList.remove('listening');
     stopTicker();
     setInterim('');
@@ -1401,6 +1491,7 @@
     state.lines.length = 0;
     state.queue.length = 0;
     state.held = '';
+    clearPreview();
     state.testOnly = false;
     clearTimeout(state.pendingTimer);
 
