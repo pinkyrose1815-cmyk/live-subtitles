@@ -461,6 +461,9 @@
     tickTimer: null,
     testOnly: false,
     lastError: false,
+    lastAlive: 0,         /* 음성 인식이 마지막으로 반응한 시각 */
+    watchTimer: null,
+    errCount: { code: '', n: 0 },   /* 같은 오류가 이어진 횟수 */
     quotaUntil: 0,        /* 사용 한도(429)가 풀릴 때까지 서버 요청을 쉼 */
     running: 0,           /* 동시에 진행 중인 번역 수 */
     preview: { token: 0, src: '', en: '', running: 0, seq: 0, shown: 0, lastAt: 0, blockedUntil: 0, timer: null },
@@ -781,7 +784,10 @@
     has: function (t) { return !!LT.ready[LT.dir(t)]; },
     translate: function (t) {
       var tr = LT.ready[LT.dir(t)];
-      return tr ? Promise.resolve(tr.translate(t)).then(clean) : Promise.reject(new Error('내장 번역기 없음'));
+      return tr ? Promise.race([
+        Promise.resolve(tr.translate(t)).then(clean),
+        wait(4000).then(function () { throw new Error('내장 번역기 응답 없음'); })
+      ]) : Promise.reject(new Error('내장 번역기 없음'));
     },
     /* 언어 파일을 처음 받을 때는 사용자의 클릭이 필요해서 시작 버튼에서 호출 */
     prepare: function () {
@@ -1121,6 +1127,8 @@
      6. 음성 인식
      ========================================================= */
   function handleResult(ev) {
+    state.lastAlive = Date.now();
+    state.errCount = { code: '', n: 0 };
     var res = ev.results;
     var interim = '';
     for (var i = ev.resultIndex; i < res.length; i++) {
@@ -1230,17 +1238,19 @@
 
     /* 3. aborted 등으로 끊겨도 말하던 문장은 살림 */
     commitInterim();
+    state.lastAlive = Date.now();
+    var ec = state.errCount;
+    if (code !== 'no-speech') state.errCount = ec = { code: code, n: ec.code === code ? ec.n + 1 : 1 };
 
     if (code === 'not-allowed' || code === 'service-not-allowed') {
       state.lastError = true;
-      showToast('마이크 사용이 허용되지 않았습니다.\n주소창 오른쪽의 마이크 아이콘에서 [허용]을 선택한 뒤 다시 시작해 주세요.', 'error', 9000);
+      showToast('마이크 사용이 허용되지 않았습니다.\n주소창 오른쪽의 마이크 아이콘에서 [허용]을 선택한 뒤 다시 시작해 주세요.', 'error', 0);
       stopMic();
       return;
     }
     if (code === 'audio-capture') {
-      state.lastError = true;
-      showToast('마이크를 찾을 수 없습니다. 마이크나 헤드셋 연결을 확인해 주세요.', 'error', 8000);
-      stopMic();
+      /* 잠깐 끊긴 마이크는 다시 연결될 때까지 계속 시도 (onend에서 재시작) */
+      showToastOnce('mic', '마이크 소리가 들어오지 않아 다시 연결하고 있습니다. 마이크나 헤드셋 연결을 확인해 주세요.', 'error', 8000);
       return;
     }
     if (code === 'language-not-supported') {
@@ -1253,14 +1263,28 @@
       showToastOnce('net', '음성 인식 서버와 연결이 끊겨 자동으로 다시 연결합니다. 인터넷 연결을 확인해 주세요.', 'warn', 6000);
       return;
     }
+    if (code === 'aborted' && ec.n >= 3) {
+      showToastOnce('aborted', '음성 인식이 계속 끊깁니다. 이 자막 앱이나 음성 입력을 쓰는 다른 탭·창이 열려 있으면 닫아 주세요.', 'warn', 9000);
+    }
     /* no-speech, aborted, 기타 → onend에서 재시작 */
   }
 
   function scheduleRestart() {
     clearTimeout(state.restartTimer);
     var delay = state.restartDelay;
-    state.restartDelay = Math.min(Math.round(state.restartDelay * 1.7), 4000);
+    state.restartDelay = Math.min(Math.round(state.restartDelay * 1.7), 2500);
     state.restartTimer = setTimeout(startRecognition, delay);
+  }
+
+  /* 감시: Chrome 음성 인식이 종료 신호 없이 멈추면 스스로 다시 연결.
+     정상이면 조용할 때도 약 10초 안에 no-speech/onend 신호가 옴 */
+  var STALL_MS = 15000;
+
+  function watchRecognition() {
+    if (!state.active) return;
+    if (state.recognizing && Date.now() - state.lastAlive > STALL_MS) {
+      restartRecognition();
+    }
   }
 
   function startRecognition() {
@@ -1286,6 +1310,7 @@
 
     r.onstart = function () {
       state.recognizing = true;
+      state.lastAlive = Date.now();
       var now = Date.now();
       state.startTimes.push(now);
       while (state.startTimes.length && (now - state.startTimes[0]) > 15000) state.startTimes.shift();
@@ -1306,6 +1331,7 @@
     };
 
     state.recog = r;
+    state.lastAlive = Date.now();
 
     try {
       r.start();
@@ -1336,6 +1362,9 @@
     state.startedAt = Date.now();
     state.lastError = false;
     document.body.classList.add('listening');
+    clearInterval(state.watchTimer);
+    state.watchTimer = setInterval(watchRecognition, 2000);
+    state.errCount = { code: '', n: 0 };
     startTicker();
     updateStatus();
     startRecognition();
@@ -1343,6 +1372,7 @@
 
   function stopMic() {
     state.active = false;
+    clearInterval(state.watchTimer);
     clearTimeout(state.restartTimer);
     clearTimeout(state.pendingTimer);
     commitInterim();
