@@ -461,8 +461,9 @@
     tickTimer: null,
     testOnly: false,
     lastError: false,
+    quotaUntil: 0,        /* 사용 한도(429)가 풀릴 때까지 서버 요청을 쉼 */
     running: 0,           /* 동시에 진행 중인 번역 수 */
-    preview: { token: 0, src: '', en: '', busy: false, lastAt: 0, blockedUntil: 0, timer: null },
+    preview: { token: 0, src: '', en: '', running: 0, seq: 0, shown: 0, lastAt: 0, blockedUntil: 0, timer: null },
     server: false         /* 번역 서버 사용 여부 */
   };
 
@@ -541,7 +542,7 @@
   /* 같은 주소에 번역 서버(api/translate)가 있으면 키 없이 서버로 번역 */
   function translateServer(text, draft) {
     var ctl = window.AbortController ? new AbortController() : null;
-    var tm = setTimeout(function () { if (ctl) ctl.abort(); }, draft ? 6000 : 15000);
+    var tm = setTimeout(function () { if (ctl) ctl.abort(); }, draft ? 5000 : 12000);
     return fetch('api/translate', {
       method: 'POST',
       signal: ctl ? ctl.signal : undefined,
@@ -554,6 +555,7 @@
         if (!res.ok) {
           var err = new Error((j && j.error) ? String(j.error) + ' (' + res.status + ')' : '번역 서버 오류 (' + res.status + ')');
           err.status = res.status;
+          if (j && j.retryMs) err.retryMs = j.retryMs;
           throw err;
         }
         if (!j || !j.text || !String(j.text).trim()) throw new Error('번역 결과가 비어 있습니다');
@@ -748,12 +750,62 @@
   }
 
   function translate(text) {
+    /* 한도에 걸린 동안에는 요청하지 않고 내장 번역으로 넘어감 */
+    if (Date.now() < state.quotaUntil && LT.has(text)) return Promise.reject(quotaError(state.quotaUntil - Date.now()));
     return translateOnce(text).catch(function (err) {
       var st = err && err.status;
       if (st === 400 || st === 401 || st === 403 || st === 404) throw err;
+      if (st === 429) {
+        var ms = err.retryMs || 20000;
+        state.quotaUntil = Date.now() + ms;
+        if (LT.has(text) || ms > 30000) throw err;
+        return wait(ms).then(function () { return translateOnce(text); });
+      }
+      if (LT.has(text)) throw err;
       return wait(700).then(function () { return translateOnce(text); });
     });
   }
+
+  function quotaError(ms) {
+    var err = new Error('번역 사용 한도를 넘었습니다 (429)');
+    err.status = 429;
+    err.retryMs = ms;
+    return err;
+  }
+
+  /* ---------- Chrome 내장 번역기: 사용 한도 없이 PC 안에서 번역 ---------- */
+  var LT = {
+    ready: {},       /* 'ko' 또는 'en'(원문 언어) -> 번역기 */
+    pending: {},
+    dir: function (t) { return /[가-힣]/.test(t) ? 'ko' : 'en'; },
+    has: function (t) { return !!LT.ready[LT.dir(t)]; },
+    translate: function (t) {
+      var tr = LT.ready[LT.dir(t)];
+      return tr ? Promise.resolve(tr.translate(t)).then(clean) : Promise.reject(new Error('내장 번역기 없음'));
+    },
+    /* 언어 파일을 처음 받을 때는 사용자의 클릭이 필요해서 시작 버튼에서 호출 */
+    prepare: function () {
+      var T = window.Translator;
+      if (!T || !T.create) return;
+      [['ko', 'en'], ['en', 'ko']].forEach(function (d) {
+        if (LT.ready[d[0]] || LT.pending[d[0]]) return;
+        LT.pending[d[0]] = true;
+        var job;
+        try {
+          job = Promise.resolve(T.create({
+            sourceLanguage: d[0], targetLanguage: d[1],
+            monitor: function (m) {
+              m.addEventListener('downloadprogress', function (e) {
+                if (e.loaded < 1) showToastOnce('lt', '빠른 번역 파일을 받는 중입니다. 처음 한 번만 받습니다.', '', 5000);
+              });
+            }
+          }));
+        } catch (e) { job = Promise.reject(e); }
+        job.then(function (tr) { LT.ready[d[0]] = tr; }, function () { /* 쓸 수 없으면 서버 번역만 사용 */ })
+          .then(function () { LT.pending[d[0]] = false; });
+      });
+    }
+  };
 
   /* =========================================================
      4. 화면 표면(surface): 본 창 + 팝업 창
@@ -880,11 +932,22 @@
   /* =========================================================
      5. 자막 줄 추가 · 번역 큐
      ========================================================= */
-  function addLine(ko, draft) {
+  function addLine(ko, draft, ready) {
     var item = { t: new Date(), ko: ko, en: '', draft: draft || '', status: 'wait', errMsg: '', els: {} };
     state.lines.push(item);
+    if (ready) { item.status = 'done'; item.en = draft; }
     attachToSurfaces(item);
     updateEmpty();
+    if (ready) { paintAll(item); updateStatus(); return; }
+    if (LT.has(ko)) {
+      item.local = LT.translate(ko);
+      item.local.then(function (v) {
+        if (!v || (item.status !== 'wait' && item.status !== 'doing')) return;
+        item.draft = v;
+        paintAll(item);
+        scrollAll(false);
+      }, function () {});
+    }
     state.queue.push(item);
     pump();
   }
@@ -892,6 +955,14 @@
   function markNokey(item) {
     item.status = 'nokey';
     paintAll(item);
+  }
+
+  function failLine(item, err) {
+    item.status = 'error';
+    item.errMsg = (err && err.message) ? err.message : '번역 실패';
+    state.lastError = true;
+    paintAll(item);
+    showToastOnce('apierr', '번역 오류: ' + item.errMsg, 'error', 8000);
   }
 
   var MAX_PARALLEL = 3;   /* 앞 문장이 늦어도 다음 문장을 기다리게 하지 않음 */
@@ -906,7 +977,7 @@
     }
     if (!item) { updateStatus(); return; }
 
-    if (!getKey()) {
+    if (!getKey() && !item.local) {
       for (i = 0; i < state.queue.length; i++) {
         if (state.queue[i].status === 'wait') markNokey(state.queue[i]);
       }
@@ -927,11 +998,13 @@
       paintAll(item);
       state.lastError = false;
     }, function (err) {
-      item.status = 'error';
-      item.errMsg = (err && err.message) ? err.message : '번역 실패';
-      state.lastError = true;
-      paintAll(item);
-      showToastOnce('apierr', '번역 오류: ' + item.errMsg + '\nAPI 키와 인터넷 연결을 확인해 주세요.', 'error', 8000);
+      /* 서버 번역이 안 되면 오류 대신 내장 번역 결과를 확정해서 보여 줌 */
+      return (item.local || Promise.reject(err)).then(function (v) {
+        if (!v) throw err;
+        item.status = 'done';
+        item.en = v;
+        paintAll(item);
+      }).catch(function () { failLine(item, err); });
     }).then(function () {
       state.running--;
       state.busy = state.running > 0;
@@ -947,7 +1020,8 @@
   }
 
   /* ---------- 말하는 도중 미리 번역 ---------- */
-  var PREVIEW_GAP = 2000;      /* 미리보기 요청 사이 최소 간격(ms) */
+  var PREVIEW_GAP_LOCAL = 250;   /* 내장 번역기: 한도가 없어 말하는 즉시 갱신(ms) */
+  var PREVIEW_GAP_SERVER = 5000; /* 서버: 사용 한도를 아끼려고 드물게 요청(ms) */
 
   function showPreview(text) {
     var keys = Object.keys(SURF);
@@ -969,6 +1043,7 @@
     var p = state.preview;
     p.token++;
     p.src = '';
+    p.asked = '';
     p.en = '';
     clearTimeout(p.timer);
     p.timer = null;
@@ -979,25 +1054,33 @@
     var p = state.preview;
     var src = state.lastInterim;
     var now = Date.now();
-    if (!state.active || !getKey() || p.busy || now < p.blockedUntil) return;
-    if (normText(src).length < 6 || src === p.src) return;
-    if (now - p.lastAt < PREVIEW_GAP) {
-      if (!p.timer) p.timer = setTimeout(function () { p.timer = null; requestPreview(); }, PREVIEW_GAP - (now - p.lastAt));
+    var local = LT.has(src);
+    var gap = local ? PREVIEW_GAP_LOCAL : PREVIEW_GAP_SERVER;
+    if (!state.active || p.running) return;
+    if (!local && (!getKey() || now < p.blockedUntil || now < state.quotaUntil)) return;
+    if (normText(src).length < (local ? 2 : 10) || src === p.src || src === p.asked) return;
+    if (now - p.lastAt < gap) {
+      if (!p.timer) p.timer = setTimeout(function () { p.timer = null; requestPreview(); }, gap - (now - p.lastAt));
       return;
     }
     var token = p.token;
-    p.busy = true;
+    var seq = ++p.seq;
+    p.running++;
+    p.asked = src;
     p.lastAt = now;
-    translateOnce(src, true).then(function (raw) {
-      if (token !== p.token) return;
+    (local ? LT.translate(src) : translateOnce(src, true)).then(function (raw) {
+      if (token !== p.token || seq < p.shown) return;   /* 늦게 온 옛 미리보기는 버림 */
+      p.shown = seq;
       p.src = src;
+      p.local = local;
       p.en = clean(raw);
       showPreview(p.en);
     }, function (err) {
       /* 미리보기 실패는 조용히 넘기고 잠시 쉼. 확정 문장은 따로 번역됨 */
-      p.blockedUntil = Date.now() + ((err && err.status === 429) ? 30000 : 5000);
+      if (p.asked === src) p.asked = '';
+      if (err && err.status === 429) p.blockedUntil = Date.now() + 60000;
     }).then(function () {
-      p.busy = false;
+      p.running--;
       requestPreview();
     });
   }
@@ -1131,8 +1214,10 @@
     if (!t) return;
     var parts = splitLong(t);
     var draft = parts.length === 1 ? draftFor(parts[0]) : '';
+    /* 미리보기가 이미 문장 전체를 번역했으면 다시 요청하지 않고 바로 확정 */
+    var ready = !!draft && !state.preview.local && normText(state.preview.src) === normText(parts[0]);
     clearPreview();
-    for (var i = 0; i < parts.length; i++) addLine(parts[i], draft);
+    for (var i = 0; i < parts.length; i++) addLine(parts[i], draft, ready);
   }
 
   function setInterim(t) {
@@ -1244,6 +1329,7 @@
       showToastOnce('nokey-start', 'API 키가 아직 없습니다. 지금은 한국어만 표시되고, 키를 넣으면 영어 자막이 나옵니다.', 'warn', 7000);
     }
 
+    LT.prepare();
     state.active = true;
     state.restartDelay = 400;
     state.startTimes = [];

@@ -34,9 +34,11 @@ let geminiModels = [
   'gemini-3.1-flash-lite',
   'gemini-3.6-flash'
 ].filter(Boolean);
-const HEDGE_MS = 1500;           // 이 시간 안에 답이 없으면 다음 모델에도 동시에 요청
-const CALL_TIMEOUT_MS = 8000;    // 모델 하나를 기다리는 최대 시간
+const HEDGE_MS = 1500;          // 확정 문장이 이 시간 안에 안 오면 다른 모델에 한 번만 더 요청
+const CALL_TIMEOUT_MS = 5000;    // 모델 하나를 기다리는 최대 시간
 const noThinkingConfig = new Set(); // thinkingLevel 설정을 받지 않는 모델
+const latency = new Map();          // 모델별 최근 응답 시간(ms). 빠른 모델을 먼저 씀
+const quotaOut = new Set();         // 사용 한도(429)에 걸린 모델
 const coolUntil = new Map();        // 방금 실패한 모델은 잠시 뒤로 미룸
 const hits = new Map();
 
@@ -72,7 +74,15 @@ async function readJson(res) {
   try { j = JSON.parse(t); } catch (e) {}
   if (!res.ok) {
     const msg = (j && j.error && j.error.message) ? String(j.error.message).slice(0, 160) : '';
-    throw new HttpErr(res.status, msg);
+    const err = new HttpErr(res.status, msg);
+    if (res.status === 429) {
+      const details = (j && j.error && j.error.details) || [];
+      err.message = '번역 사용 한도를 넘었습니다';
+      err.daily = /PerDay/i.test(JSON.stringify(details));
+      const d = details.find((x) => x && x.retryDelay);
+      err.retryMs = err.daily ? 3600000 : Math.max(1000, Math.ceil((parseFloat(d && d.retryDelay) || 20) * 1000));
+    }
+    throw err;
   }
   return j;
 }
@@ -93,14 +103,20 @@ async function listGeminiModels(key) {
   return names.sort((x, y) => score(y) - score(x)).slice(0, 3);
 }
 
-async function callGemini(model, text, key) {
+function noteLatency(model, ms) {
+  const old = latency.get(model);
+  latency.set(model, old === undefined ? ms : old * 0.6 + ms * 0.4);
+}
+
+async function callGemini(model, text, key, cancel) {
   const gen = { temperature: 0.2, maxOutputTokens: 400 };
   if (!noThinkingConfig.has(model)) gen.thinkingConfig = { thinkingLevel: 'minimal' };
+  const t0 = Date.now();
   try {
     const data = await readJson(await fetch(GEMINI_BASE + 'models/' + model + ':generateContent', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
-      signal: AbortSignal.timeout(CALL_TIMEOUT_MS),
+      signal: AbortSignal.any([cancel, AbortSignal.timeout(CALL_TIMEOUT_MS)]),
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
         contents: [{ role: 'user', parts: [{ text }] }],
@@ -109,41 +125,48 @@ async function callGemini(model, text, key) {
     }));
     const c = data && data.candidates && data.candidates[0];
     const out = ((c && c.content && c.content.parts) || []).map((x) => (x && !x.thought && x.text) || '').join('');
-    coolUntil.delete(model);
+    noteLatency(model, Date.now() - t0);
+    quotaOut.delete(model);
     return { text: out, model };
   } catch (err) {
+    const ms = Date.now() - t0;
+    if (cancel.aborted) { if (ms > HEDGE_MS) noteLatency(model, ms); throw err; }
     if (err.status === 400 && !noThinkingConfig.has(model)) {
       noThinkingConfig.add(model);
-      return callGemini(model, text, key);
+      return callGemini(model, text, key, cancel);
     }
     if (err.name === 'TimeoutError') err = new HttpErr(504, '번역 모델의 응답이 늦습니다');
-    coolUntil.set(model, Date.now() + (err.status === 404 ? 3600000 : 30000));
+    noteLatency(model, Math.max(ms, CALL_TIMEOUT_MS));
+    if (err.status !== 504) coolUntil.set(model, Date.now() + (err.status === 404 ? 3600000 : err.retryMs || 30000));
+    if (err.status === 429) quotaOut.add(model);
     throw err;
   }
 }
 
-// 순서대로 시도하되, 실패하면 즉시, 늦으면 HEDGE_MS 뒤에 다음 모델도 함께 돌려 가장 빠른 답을 씁니다.
-function raceModels(models, text, key) {
+// 실패하면 다음 모델로 넘어갑니다. hedge면 늦을 때 한 번만 더 요청하고 먼저 온 답을 씁니다.
+function raceModels(models, text, key, hedge) {
   return new Promise((resolve, reject) => {
+    const cancel = new AbortController();
+    const dead = new Set();
     let next = 0, running = 0, done = false, timer = null, firstErr = null;
+    const finish = (fn, v) => { done = true; clearTimeout(timer); fn(v); cancel.abort(); };
     const launch = () => {
       clearTimeout(timer);
-      if (done || next >= models.length) return;
+      while (next < models.length && dead.has(models[next])) next++;
+      if (done) return;
+      if (next >= models.length) { if (!running) finish(reject, firstErr); return; }
       const model = models[next++];
       running++;
-      if (next < models.length) timer = setTimeout(launch, HEDGE_MS);
-      callGemini(model, text, key).then((r) => {
-        if (done) return;
-        done = true; clearTimeout(timer); resolve(r);
+      if (hedge) { hedge = false; timer = setTimeout(launch, HEDGE_MS); }
+      callGemini(model, text, key, cancel.signal).then((r) => {
+        if (!done) finish(resolve, r);
       }, (err) => {
         running--;
-        firstErr = firstErr || err;
         if (done) return;
-        if (err.status === 400 || err.status === 401 || err.status === 403 || (next >= models.length && !running)) {
-          done = true; clearTimeout(timer); reject(err.status === 404 ? firstErr : err);
-          return;
-        }
-        if (next < models.length) launch();
+        firstErr = firstErr || err;
+        if ([400, 401, 403].includes(err.status)) return finish(reject, err);
+        if (err.status !== 504) dead.add(model);
+        launch();
       });
     };
     launch();
@@ -153,14 +176,20 @@ function raceModels(models, text, key) {
 async function gemini(text, draft) {
   const key = String(process.env.GEMINI_API_KEY).trim();
   const now = Date.now();
-  let order = geminiModels.slice();
-  // 미리보기는 두 번째 모델부터 써서 확정 문장용 한도를 아낍니다.
-  if (draft && order.length > 1) order.push(order.shift());
-  const ready = order.filter((m) => (coolUntil.get(m) || 0) <= now);
-  if (ready.length) order = ready;
-  if (draft) order = order.slice(0, 2);
+  const guess = (m) => latency.has(m) ? latency.get(m) : (/lite/.test(m) ? 900 : 2500);
+  let order = geminiModels.filter((m) => (coolUntil.get(m) || 0) <= now);
+  if (!order.length) {
+    if (geminiModels.every((m) => quotaOut.has(m))) {
+      const err = new HttpErr(429, '번역 사용 한도를 넘었습니다');   // 헛된 요청으로 한도를 더 쓰지 않음
+      err.retryMs = Math.max(1000, Math.min(...geminiModels.map((m) => coolUntil.get(m))) - now);
+      throw err;
+    }
+    order = geminiModels.slice();
+  }
+  order.sort((a, b) => guess(a) - guess(b));
+  if (draft) order = [order[1] || order[0]];   // 미리보기는 확정 번역과 다른 모델에 한 번만 요청
   try {
-    return await raceModels(order, text, key);
+    return await raceModels(order, text, key, !draft);
   } catch (err) {
     if (err.status !== 404) throw err;
     const found = await listGeminiModels(key);
@@ -219,6 +248,6 @@ module.exports = async function handler(req, res) {
     return res.status(200).json({ text: r.text, provider: p, model: r.model, ms: Date.now() - t0 });
   } catch (err) {
     const status = err.status || 502;
-    return res.status(status >= 400 && status < 600 ? status : 502).json({ error: err.message || '번역 실패' });
+    return res.status(status >= 400 && status < 600 ? status : 502).json({ error: err.message || '번역 실패', retryMs: err.retryMs, daily: err.daily });
   }
 };
